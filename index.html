@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Навигатор СНГ</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--bg:#0d1a26;--panel:#14283a;--text:#f2f6f8;--muted:#9fb3c4;--route:#2f8cff;--warn:#ffcc33;--bad:#e8443a}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font:16px -apple-system,system-ui,sans-serif}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+#top,#bottom{background:var(--panel);padding:10px}
+#map{flex:1;min-height:0}
+.leaflet-tile{filter:invert(1) hue-rotate(180deg) brightness(.95) contrast(.9)}
+input,button{font:inherit;min-height:48px;border:0;border-radius:10px;padding:0 14px}
+input{flex:1;min-width:0;background:#fff;color:#000}
+button{background:var(--route);color:#fff;font-weight:600}
+.row{display:flex;gap:8px;align-items:center}
+#list button{display:block;width:100%;text-align:left;margin-top:6px;background:#203a52;padding:8px 12px}
+#next{font-size:22px;font-weight:700;margin-top:8px}
+#alert{color:var(--warn);font-weight:600}
+.sign{width:68px;height:68px;border-radius:50%;background:#fff;color:#000;border:7px solid var(--bad);display:grid;place-items:center;font-size:24px;font-weight:800;flex:none}
+#speed{font-size:52px;font-weight:800;min-width:96px;text-align:center;line-height:1}
+#speed.over{color:var(--bad)}
+small,#info{color:var(--muted);font-size:13px}
+@media(orientation:landscape){body{display:grid;grid-template:1fr auto/340px 1fr}#top{grid-area:1/1;overflow:auto}#bottom{grid-area:2/1}#map{grid-area:1/2/3}}
+</style></head><body>
+<div id="top">
+<form class="row" id="form"><input id="q" placeholder="Куда едем? Город, улица, дом" enterkeyhint="search"><button>Найти</button></form>
+<div id="list"></div><div id="next">Нажмите «Старт»</div><div id="alert" role="alert"></div>
+</div>
+<div id="map"></div>
+<div id="bottom">
+<div class="row"><div id="speed">–<br><small>км/ч</small></div><div class="sign" id="limit">?</div>
+<div style="flex:1"><div id="trip">Маршрут не построен</div><small id="near"></small></div>
+<button id="start">Старт</button></div>
+<div id="info">Обгон: нет данных. Знаки и ПДД всегда важнее приложения.</div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const map=L.map('map',{zoomControl:false}).setView([55.75,37.62],5);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© участники OpenStreetMap'}).addTo(map);
+const poiLayer=L.layerGroup().addTo(map);
+let pos=null,me=null,dest=null,route=null,lines=[],follow=true,voice=false,ways=[],pois=[],loadedAt=null,loading=false,lastTry=0,lastReroute=0,travelled=0,dataDate='';
+const said=new Set();
+const R=6371000,rad=Math.PI/180;
+const dist=(a,b)=>map.distance(a,b);
+const bearing=(a,b)=>(Math.atan2((b[1]-a[1])*Math.cos(a[0]*rad),b[0]-a[0])/rad+360)%360;
+const diff=(a,b)=>Math.abs((a-b+540)%360-180);
+const fmt=m=>m<1000?Math.round(m/10)*10+' м':(m/1000).toFixed(1)+' км';
+const esc=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+function say(key,text){
+  if(said.has(key))return;said.add(key);
+  if(!voice)return;
+  const u=new SpeechSynthesisUtterance(text);u.lang='ru-RU';speechSynthesis.speak(u);
+}
+function segment(p,a,b){
+  const k=Math.cos(p[0]*rad),x=(b[1]-a[1])*k,y=b[0]-a[0];
+  const t=Math.max(0,Math.min(1,(((p[1]-a[1])*k)*x+(p[0]-a[0])*y)/(x*x+y*y||1)));
+  return{t,d:Math.hypot((p[1]-a[1])*k-t*x,p[0]-a[0]-t*y)*rad*R};
+}
+$('start').onclick=()=>{
+  voice=true;follow=true;say('start'+Date.now(),'Навигатор включён');
+  if(pos){map.setView(pos.ll,16);return}
+  if(!navigator.geolocation)return $('next').textContent='Браузер не поддерживает геолокацию';
+  $('next').textContent='Ищу спутники…';
+  navigator.geolocation.watchPosition(onPos,e=>$('next').textContent=e.code==1?'Разрешите доступ к геопозиции в настройках Safari':'Нет сигнала GPS',{enableHighAccuracy:true,maximumAge:1000});
+  navigator.wakeLock?.request('screen').catch(()=>{});
+};
+map.on('dragstart',()=>follow=false);
+function onPos({coords:c}){
+  const ll=[c.latitude,c.longitude],prev=pos;
+  let h=c.heading,v=c.speed;
+  if(prev){const d=dist(prev.ll,ll);if(!Number.isFinite(h))h=d>5?bearing(prev.ll,ll):prev.h;if(d>5&&c.accuracy<30)travelled+=d;}
+  pos={ll,h,v:v==null?null:v*3.6,acc:c.accuracy};
+  if(!me)me=L.circleMarker(ll,{radius:11,color:'#fff',weight:4,fillColor:'#2f8cff',fillOpacity:1}).addTo(map);
+  me.setLatLng(ll);
+  if(follow)map.setView(ll,Math.max(map.getZoom(),16));
+  $('speed').firstChild.textContent=pos.v==null?'–':Math.round(pos.v);
+  if(!route)$('next').textContent='Местоположение найдено, точность '+Math.round(c.accuracy)+' м';
+  loadRoad();road();guide();
+}
+$('form').onsubmit=async e=>{
+  e.preventDefault();const q=$('q').value.trim();if(!q)return;
+  $('list').textContent='Поиск…';
+  try{
+    const r=await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=4&accept-language=ru&countrycodes=ru,by,kz,kg,am,az,md,tj,tm,uz&q='+encodeURIComponent(q));
+    if(!r.ok)throw 0;const found=await r.json();
+    $('list').textContent=found.length?'':'Ничего не найдено. Уточните город.';
+    found.forEach(f=>{const b=document.createElement('button');b.textContent=f.display_name;
+      b.onclick=()=>{dest=[+f.lat,+f.lon];$('list').textContent='';travelled=0;build()};$('list').append(b)});
+  }catch{$('list').textContent='Поиск недоступен. Проверьте интернет.'}
+};
+async function build(){
+  if(!pos)return $('next').textContent='Сначала нажмите «Старт» и дождитесь GPS';
+  try{
+    const p=x=>x[1]+','+x[0];
+    const j=await(await fetch(`https://router.project-osrm.org/route/v1/driving/${p(pos.ll)};${p(dest)}?overview=full&geometries=geojson&steps=true&alternatives=true`)).json();
+    if(j.code!=='Ok')throw 0;
+    pick(j.routes,0);follow=true;
+  }catch{$('next').textContent='Не удалось построить маршрут. Повторите поиск.'}
+}
+function pick(all,i){
+  lines.forEach(l=>l.remove());
+  lines=all.map((r,n)=>L.polyline(r.geometry.coordinates.map(c=>[c[1],c[0]]),{color:n==i?'#2f8cff':'#8494a3',weight:n==i?8:5}).on('click',()=>pick(all,n)).addTo(map));
+  lines[i].bringToFront();
+  const r=all[i],pts=lines[i].getLatLngs().map(p=>[p.lat,p.lng]),cum=[0];
+  for(let n=1;n<pts.length;n++)cum.push(cum[n-1]+dist(pts[n-1],pts[n]));
+  let at=0;const steps=r.legs[0].steps.map(s=>{const o={at,s};at+=s.distance;return o});
+  route={pts,cum,steps,total:r.distance,time:r.duration};
+  for(const k of said)if(k.startsWith('m'))said.delete(k);
+  guide();
+}
+function maneuver({type,modifier,exit}){
+  if(type==='arrive')return'вы прибудете в пункт назначения';
+  if(type.includes('roundabout')||type==='rotary')return'круговое движение'+(exit?', съезд номер '+exit:'');
+  const m={left:'поверните налево',right:'поверните направо','slight left':'держитесь левее','slight right':'держитесь правее','sharp left':'резко поверните налево','sharp right':'резко поверните направо',uturn:'развернитесь, если это разрешено знаками',straight:'двигайтесь прямо'};
+  return m[modifier]||'следуйте по маршруту';
+}
+function guide(){
+  if(!route||!pos)return;
+  let best={d:1e9},along=0;
+  for(let i=1;i<route.pts.length;i++){const s=segment(pos.ll,route.pts[i-1],route.pts[i]);
+    if(s.d<best.d){best=s;along=route.cum[i-1]+s.t*(route.cum[i]-route.cum[i-1])}}
+  if(best.d>Math.max(60,pos.acc*2)){
+    $('next').textContent='Вы отклонились, перестраиваю';
+    if(Date.now()-lastReroute>15000){lastReroute=Date.now();build()}
+    return;
+  }
+  const left=Math.max(0,route.total-along),sec=route.time*left/(route.total||1);
+  $('trip').textContent=`Осталось ${fmt(left)}, прибытие ${new Date(Date.now()+sec*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})} (без пробок)`;
+  if(left<30){$('next').textContent='Вы прибыли в пункт назначения';say('marrive','Вы прибыли в пункт назначения');return}
+  const n=route.steps.findIndex(x=>x.at>along+10);if(n<0)return;
+  const st=route.steps[n],d=st.at-along,t=maneuver(st.s.maneuver);
+  $('next').textContent=fmt(d)+': '+t+(st.s.name?', '+st.s.name:'');
+  if(d<80)say('m'+n+'c',t);
+  else if(d<=550&&d>300)say('m'+n+'a',`Через ${Math.round(d/50)*50} метров ${t}`);
+  else if(d<=220)say('m'+n+'b',`Через ${Math.round(d/50)*50} метров ${t}`);
+}
+async function loadRoad(){
+  if(loading||Date.now()-lastTry<20000||(loadedAt&&dist(loadedAt,pos.ll)<800))return;
+  loading=true;lastTry=Date.now();const here=pos.ll,a=here.join(',');
+  const q=`[out:json][timeout:20];(way(around:1500,${a})[highway][~"^(maxspeed|overtaking)"~"."];node(around:3000,${a})[highway=speed_camera];nwr(around:5000,${a})[amenity~"^(fuel|parking)$"][access!=private];nwr(around:20000,${a})[highway~"^(rest_area|services)$"];node(around:2000,${a})[railway=level_crossing];);out meta geom center 500;`;
+  try{
+    const r=await fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:new URLSearchParams({data:q})});
+    if(!r.ok)throw 0;const j=await r.json();
+    loadedAt=here;dataDate=(j.osm3s?.timestamp_osm_base||'').slice(0,10);
+    ways=j.elements.filter(e=>e.geometry&&e.tags.highway&&(e.tags.maxspeed||e.tags.overtaking||Object.keys(e.tags).some(k=>/^(maxspeed|overtaking)/.test(k))));
+    pois=[];poiLayer.clearLayers();
+    for(const e of j.elements){const t=e.tags,ll=e.lat?[e.lat,e.lon]:e.center?[e.center.lat,e.center.lon]:null;
+      const kind=t.highway==='speed_camera'?'camera':t.amenity||(t.railway?'rail':/rest_area|services/.test(t.highway)?'rest':null);
+      if(!kind||!ll)continue;
+      const[name,color]={camera:['Камера скорости (по OSM)','#e8443a'],fuel:['Заправка','#35c46a'],parking:['Парковка, '+(t.fee==='no'?'бесплатная':t.fee==='yes'?'платная':'оплата неизвестна'),'#7aa7ff'],rest:['Зона отдыха','#b58cff'],rail:['Ж/д переезд','#ffcc33']}[kind]||[];
+      if(!name)continue;pois.push({kind,ll,id:e.id});
+      L.circleMarker(ll,{radius:7,color,fillOpacity:.9}).bindPopup(`<b>${name}</b><br>${esc(t.name||'')}<br>Координаты: ${ll[0].toFixed(5)}, ${ll[1].toFixed(5)}${kind==='camera'?'<br>Направление: '+esc(t.direction||'неизвестно'):''}<br>Запись OSM изменена: ${e.timestamp.slice(0,10)}<br>Не проверено на месте`).addTo(poiLayer);
+    }
+  }catch{$('near').textContent='Дорожные данные не загрузились'}
+  loading=false;
+}
+function road(){
+  let way=null,fwd=true,min=Math.max(20,Math.min(pos.acc,35));
+  if(Number.isFinite(pos.h))for(const w of ways){const g=w.geometry;
+    for(let i=1;i<g.length;i++){const a=[g[i-1].lat,g[i-1].lon],b=[g[i].lat,g[i].lon],s=segment(pos.ll,a,b);
+      const off=diff(pos.h,bearing(a,b));
+      if(s.d<min&&(off<35||off>145)){min=s.d;way=w;fwd=off<90}}}
+  const t=way?.tags||{},side=fwd?'forward':'backward';
+  const raw=t['maxspeed:'+side]||t.maxspeed,lim=/^\d+$/.test(raw)?+raw:null;
+  const temp=Object.keys(t).some(k=>/^maxspeed.*conditional/.test(k));
+  $('limit').textContent=lim||'?';
+  const over=lim&&pos.v>lim+3;
+  $('speed').classList.toggle('over',!!over);
+  if(over)say('o'+way.id,'Превышение скорости');else if(way)said.delete('o'+way.id);
+  if(lim)say('l'+way.id+side+lim,`Ограничение скорости ${lim} километров в час, по данным карты`);
+  const ot=t['overtaking:'+side]||t.overtaking;
+  const banned=ot==='no'||ot===(fwd?'backward':'forward');
+  if(banned)say('n'+way.id+side,'Впереди запрещён обгон');
+  $('info').textContent=`Обгон: ${banned?'запрещён':'не подтверждён, смотрите знаки'}.${temp?' Есть временные/условные ограничения.':''} OSM от ${dataDate||'?'}.`;
+  const ahead=k=>pois.filter(p=>p.kind===k).map(p=>({...p,d:dist(pos.ll,p.ll),a:Number.isFinite(pos.h)?diff(pos.h,bearing(pos.ll,p.ll)):180})).sort((x,y)=>x.d-y.d);
+  let warn='';
+  for(const[k,label,range]of[['camera','камера контроля скорости',600],['rail','железнодорожный переезд',500],['rest','зона отдыха',1000]]){
+    const p=ahead(k).find(p=>p.d<range&&p.a<35);
+    if(p){warn=warn||`Впереди ${label}: ${fmt(p.d)}`;say(k+p.id,'Впереди '+label)}
+  }
+  $('alert').textContent=warn;
+  $('near').textContent=[['fuel','АЗС'],['parking','Парковка'],['rest','Отдых']].map(([k,n])=>{const p=ahead(k)[0];return p?`${n} ${fmt(p.d)} по прямой`:''}).filter(Boolean).join(', ')+(travelled?`. Пройдено ${fmt(travelled)}`:'');
+}
+</script></body></html>
